@@ -119,6 +119,36 @@ func merge(userConf, imageConf *containertypes.Config) error {
 	return nil
 }
 
+// mergeImageConfigs creates a merged container config from two image configs.
+// Primary config values take precedence; secondary fills gaps via merge().
+func mergeImageConfigs(primary, secondary *containertypes.Config) (*containertypes.Config, error) {
+	if primary == nil && secondary == nil {
+		return nil, nil
+	}
+	if primary == nil {
+		primary = secondary
+		secondary = nil
+	}
+	// Clone primary so we don't mutate the original
+	result := *primary
+	result.Env = append([]string(nil), primary.Env...)
+	if primary.ExposedPorts != nil {
+		result.ExposedPorts = maps.Clone(primary.ExposedPorts)
+	}
+	if primary.Labels != nil {
+		result.Labels = maps.Clone(primary.Labels)
+	}
+	if primary.Volumes != nil {
+		result.Volumes = maps.Clone(primary.Volumes)
+	}
+	if secondary != nil {
+		if err := merge(&result, secondary); err != nil {
+			return nil, err
+		}
+	}
+	return &result, nil
+}
+
 // CreateImageFromContainer creates a new image from a container. The container
 // config will be updated by applying the change set to the custom config, then
 // applying that config over the existing container config.

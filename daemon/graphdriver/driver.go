@@ -94,6 +94,18 @@ type Driver interface {
 	DiffDriver
 }
 
+// ComposableDriver is an optional interface for drivers that support
+// creating a writable layer on top of an arbitrary set of lower layers,
+// not necessarily from a single parent chain. This enables image composition
+// (e.g. "docker run imageA+imageB") by union-mounting layers from multiple images.
+type ComposableDriver interface {
+	Driver
+	// CreateReadWriteComposed creates a writable layer with the given id,
+	// using the provided ordered list of lower layer cache IDs.
+	// The caller is responsible for ordering: uppermost first, base last.
+	CreateReadWriteComposed(id string, lowerCacheIDs []string, opts *CreateOpts) error
+}
+
 // DiffGetterDriver is the interface for layered file system drivers that
 // provide a specialized function for getting file contents for tar-split.
 type DiffGetterDriver interface {

@@ -93,7 +93,12 @@ func (daemon *Daemon) containerCreate(ctx context.Context, daemonCfg *configStor
 	}
 
 	if opts.params.Platform == nil && opts.params.Config.Image != "" {
-		img, err := daemon.imageService.GetImage(ctx, opts.params.Config.Image, imagebackend.GetImageOpts{})
+		// For composed images (A+B), check the primary image's platform
+		imgRef := opts.params.Config.Image
+		if i := strings.IndexByte(imgRef, '+'); i > 0 {
+			imgRef = imgRef[:i]
+		}
+		img, err := daemon.imageService.GetImage(ctx, imgRef, imagebackend.GetImageOpts{})
 		if err != nil {
 			return containertypes.CreateResponse{}, err
 		}
@@ -165,18 +170,48 @@ func labelsAsOTelAttributes(labels map[string]string) []attribute.KeyValue {
 // Create creates a new container from the given configuration with a given name.
 func (daemon *Daemon) create(ctx context.Context, daemonCfg *config.Config, opts createOpts) (retC *container.Container, retErr error) {
 	var (
-		ctr         *container.Container
-		img         *image.Image
-		imgManifest *ocispec.Descriptor
-		imgID       image.ID
-		err         error
-		platform    = platforms.DefaultSpec()
+		ctr          *container.Container
+		img          *image.Image
+		secondaryImg *image.Image
+		imgManifest  *ocispec.Descriptor
+		imgID        image.ID
+		err          error
+		platform     = platforms.DefaultSpec()
+		composed     bool
 	)
 
 	if opts.params.Config.Image != "" {
-		img, err = daemon.imageService.GetImage(ctx, opts.params.Config.Image, imagebackend.GetImageOpts{Platform: opts.params.Platform})
-		if err != nil {
-			return nil, err
+		// Check for image composition syntax: "imageA+imageB"
+		if parts := strings.SplitN(opts.params.Config.Image, "+", 2); len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+			composed = true
+			img, err = daemon.imageService.GetImage(ctx, parts[0], imagebackend.GetImageOpts{Platform: opts.params.Platform})
+			if err != nil {
+				return nil, fmt.Errorf("primary image %q: %w", parts[0], err)
+			}
+			secondaryImg, err = daemon.imageService.GetImage(ctx, parts[1], imagebackend.GetImageOpts{Platform: opts.params.Platform})
+			if err != nil {
+				return nil, fmt.Errorf("secondary image %q: %w", parts[1], err)
+			}
+			// Validate platform match
+			pPlat, sPlat := img.Platform(), secondaryImg.Platform()
+			if pPlat.OS != sPlat.OS || pPlat.Architecture != sPlat.Architecture {
+				return nil, errdefs.InvalidParameter(fmt.Errorf("cannot compose images with different platforms: %s/%s vs %s/%s", pPlat.OS, pPlat.Architecture, sPlat.OS, sPlat.Architecture))
+			}
+			// Merge image configs: primary wins, secondary fills gaps
+			mergedImgConf, err := mergeImageConfigs(img.Config, secondaryImg.Config)
+			if err != nil {
+				return nil, errdefs.InvalidParameter(err)
+			}
+			if mergedImgConf != nil {
+				if err := merge(opts.params.Config, mergedImgConf); err != nil {
+					return nil, errdefs.InvalidParameter(err)
+				}
+			}
+		} else {
+			img, err = daemon.imageService.GetImage(ctx, opts.params.Config.Image, imagebackend.GetImageOpts{Platform: opts.params.Platform})
+			if err != nil {
+				return nil, err
+			}
 		}
 		if img.Details != nil {
 			imgManifest = img.Details.ManifestDescriptor
@@ -195,8 +230,18 @@ func (daemon *Daemon) create(ctx context.Context, daemonCfg *config.Config, opts
 		opts.params.Config.ArgsEscaped = true
 	}
 
-	if err := daemon.mergeAndVerifyConfig(opts.params.Config, img); err != nil {
-		return nil, errdefs.InvalidParameter(err)
+	if !composed {
+		if err := daemon.mergeAndVerifyConfig(opts.params.Config, img); err != nil {
+			return nil, errdefs.InvalidParameter(err)
+		}
+	} else {
+		// For composed images, config was already merged above; just validate
+		if len(opts.params.Config.Entrypoint) == 1 && opts.params.Config.Entrypoint[0] == "" {
+			opts.params.Config.Entrypoint = nil
+		}
+		if len(opts.params.Config.Entrypoint) == 0 && len(opts.params.Config.Cmd) == 0 {
+			return nil, errdefs.InvalidParameter(errors.New("no command specified"))
+		}
 	}
 
 	if err := daemon.mergeAndVerifyLogConfig(&opts.params.HostConfig.LogConfig); err != nil {
@@ -228,7 +273,13 @@ func (daemon *Daemon) create(ctx context.Context, daemonCfg *config.Config, opts
 	ctr.ImageManifest = imgManifest
 
 	// Set RWLayer for container after mount labels have been set
-	rwLayer, err := daemon.imageService.CreateLayer(ctr, setupInitLayer(daemon.idMapping.RootPair()))
+	var rwLayer container.RWLayer
+	initFunc := setupInitLayer(daemon.idMapping.RootPair())
+	if composed {
+		rwLayer, err = daemon.imageService.CreateComposedLayer(img, secondaryImg, ctr, initFunc)
+	} else {
+		rwLayer, err = daemon.imageService.CreateLayer(ctr, initFunc)
+	}
 	if err != nil {
 		return nil, errdefs.System(err)
 	}

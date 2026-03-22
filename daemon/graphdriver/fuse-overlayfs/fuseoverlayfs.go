@@ -5,6 +5,7 @@ package fuseoverlayfs
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -228,6 +229,59 @@ func (d *Driver) create(id, parent string, opts *graphdriver.CreateOpts) (retErr
 	}
 
 	return nil
+}
+
+// CreateReadWriteComposed creates a writable layer with an arbitrary set of
+// lower layers identified by their cache IDs, ordered uppermost-first.
+func (d *Driver) CreateReadWriteComposed(id string, lowerCacheIDs []string, opts *graphdriver.CreateOpts) (retErr error) {
+	if len(lowerCacheIDs) == 0 {
+		return d.CreateReadWrite(id, "", opts)
+	}
+	if len(lowerCacheIDs) > maxDepth {
+		return errors.New("max depth exceeded")
+	}
+	if opts != nil && len(opts.StorageOpt) != 0 {
+		return errors.New("--storage-opt is not supported")
+	}
+
+	dir := d.dir(id)
+	uid, gid := d.idMap.RootPair()
+	if err := user.MkdirAllAndChown(path.Dir(dir), 0o710, uid, gid); err != nil {
+		return err
+	}
+	if err := user.MkdirAndChown(dir, 0o710, uid, gid); err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			os.RemoveAll(dir)
+		}
+	}()
+
+	if err := user.MkdirAndChown(path.Join(dir, diffDirName), 0o755, uid, gid); err != nil {
+		return err
+	}
+	if err := user.MkdirAndChown(path.Join(dir, workDirName), 0o710, uid, gid); err != nil {
+		return err
+	}
+
+	lid := overlayutils.GenerateID(idLength, logger)
+	if err := os.Symlink(path.Join("..", id, diffDirName), path.Join(d.home, linkDir, lid)); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path.Join(dir, "link"), []byte(lid), 0o644); err != nil {
+		return err
+	}
+
+	lowers := make([]string, 0, len(lowerCacheIDs))
+	for _, cacheID := range lowerCacheIDs {
+		link, err := os.ReadFile(path.Join(d.dir(cacheID), "link"))
+		if err != nil {
+			return fmt.Errorf("reading link for cache layer %s: %w", cacheID, err)
+		}
+		lowers = append(lowers, path.Join(linkDir, string(link)))
+	}
+	return os.WriteFile(path.Join(dir, lowerFile), []byte(strings.Join(lowers, ":")), 0o644)
 }
 
 func (d *Driver) getLower(parent string) (string, error) {

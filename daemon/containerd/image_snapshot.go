@@ -46,6 +46,11 @@ func (i *ImageService) CreateLayerFromImage(img *image.Image, layerName string, 
 	return i.createLayer(descriptor, layerName, rwLayerOpts, nil)
 }
 
+// CreateComposedLayer is not supported by the containerd image service.
+func (i *ImageService) CreateComposedLayer(_, _ *image.Image, _ *container.Container, _ layer.MountInit) (container.RWLayer, error) {
+	return nil, fmt.Errorf("image composition is not supported with the containerd image store")
+}
+
 func (i *ImageService) createLayer(descriptor *ocispec.Descriptor, layerName string, rwLayerOpts *layer.CreateRWLayerOpts, initFunc layer.MountInit) (container.RWLayer, error) {
 	ctx := context.TODO()
 	var parentSnapshot string

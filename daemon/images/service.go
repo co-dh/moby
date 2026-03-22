@@ -18,6 +18,7 @@ import (
 	"github.com/moby/moby/v2/daemon/internal/layer"
 	refstore "github.com/moby/moby/v2/daemon/internal/refstore"
 	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/identity"
 	"github.com/pkg/errors"
 )
 
@@ -151,6 +152,62 @@ func (i *ImageService) CreateLayerFromImage(img *image.Image, layerName string, 
 	}
 
 	return i.layerStore.CreateRWLayer(layerName, layerID, rwLayerOpts)
+}
+
+// CreateComposedLayer creates a writable layer that combines layers from two images.
+// The primary image's unique layers sit on top (winning file conflicts).
+// Layer order (top to bottom): primary unique, secondary unique, shared base.
+func (i *ImageService) CreateComposedLayer(primaryImg, secondaryImg *image.Image, ctr *container.Container, initFunc layer.MountInit) (container.RWLayer, error) {
+	primaryDiffIDs := primaryImg.RootFS.DiffIDs
+	secondaryDiffIDs := secondaryImg.RootFS.DiffIDs
+
+	// Find common DiffID prefix length
+	commonLen := 0
+	for commonLen < len(primaryDiffIDs) && commonLen < len(secondaryDiffIDs) {
+		if primaryDiffIDs[commonLen] != secondaryDiffIDs[commonLen] {
+			break
+		}
+		commonLen++
+	}
+
+	// Compute all ChainIDs for both images.
+	// identity.ChainIDs converts DiffIDs in-place to ChainIDs.
+	pChainIDs := make([]digest.Digest, len(primaryDiffIDs))
+	copy(pChainIDs, primaryDiffIDs)
+	identity.ChainIDs(pChainIDs)
+
+	sChainIDs := make([]digest.Digest, len(secondaryDiffIDs))
+	copy(sChainIDs, secondaryDiffIDs)
+	identity.ChainIDs(sChainIDs)
+
+	// Build ordered lower chain IDs: primary unique (top..bottom), secondary unique (top..bottom), shared (top..bottom)
+	totalLayers := len(pChainIDs) + len(sChainIDs) - commonLen
+	lowerChainIDs := make([]layer.ChainID, 0, totalLayers)
+	// Primary unique layers, top-first
+	for j := len(pChainIDs) - 1; j >= commonLen; j-- {
+		lowerChainIDs = append(lowerChainIDs, pChainIDs[j])
+	}
+	// Secondary unique layers, top-first
+	for j := len(sChainIDs) - 1; j >= commonLen; j-- {
+		lowerChainIDs = append(lowerChainIDs, sChainIDs[j])
+	}
+	// Shared base layers, top-first
+	for j := commonLen - 1; j >= 0; j-- {
+		lowerChainIDs = append(lowerChainIDs, pChainIDs[j])
+	}
+
+	// Primary parent is the topmost image's full chain ID (for metadata)
+	var primaryParent layer.ChainID
+	if len(pChainIDs) > 0 {
+		primaryParent = pChainIDs[len(pChainIDs)-1]
+	}
+
+	rwLayerOpts := &layer.CreateRWLayerOpts{
+		MountLabel: ctr.MountLabel,
+		InitFunc:   initFunc,
+		StorageOpt: ctr.HostConfig.StorageOpt,
+	}
+	return i.layerStore.CreateRWLayerComposed(ctr.ID, primaryParent, lowerChainIDs, rwLayerOpts)
 }
 
 // GetLayerByID returns a layer by ID

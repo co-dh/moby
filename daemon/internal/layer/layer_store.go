@@ -544,6 +544,101 @@ func (ls *layerStore) CreateRWLayer(name string, parent ChainID, opts *CreateRWL
 	return m.getReference(), nil
 }
 
+func (ls *layerStore) CreateRWLayerComposed(name string, primaryParent ChainID, lowerChainIDs []ChainID, opts *CreateRWLayerOpts) (_ RWLayer, retErr error) {
+	var (
+		storageOpt map[string]string
+		initFunc   MountInit
+		mountLabel string
+	)
+	if opts != nil {
+		mountLabel = opts.MountLabel
+		storageOpt = opts.StorageOpt
+		initFunc = opts.InitFunc
+	}
+
+	ls.locker.Lock(name)
+	defer ls.locker.Unlock(name)
+
+	ls.mountL.Lock()
+	_, ok := ls.mounts[name]
+	ls.mountL.Unlock()
+	if ok {
+		return nil, ErrMountNameConflict
+	}
+
+	cd, ok := ls.driver.(graphdriver.ComposableDriver)
+	if !ok {
+		return nil, fmt.Errorf("storage driver %q does not support image composition", ls.driver.String())
+	}
+
+	// Look up primaryParent roLayer for metadata
+	var p *roLayer
+	if string(primaryParent) != "" {
+		ls.layerL.Lock()
+		p = ls.get(primaryParent)
+		ls.layerL.Unlock()
+		if p == nil {
+			return nil, ErrLayerDoesNotExist
+		}
+		defer func() {
+			if retErr != nil {
+				ls.layerL.Lock()
+				_, _ = ls.releaseLayer(p)
+				ls.layerL.Unlock()
+			}
+		}()
+	}
+
+	// Resolve each ChainID to its cache ID
+	cacheIDs := make([]string, 0, len(lowerChainIDs))
+	ls.layerL.Lock()
+	for _, chainID := range lowerChainIDs {
+		l := ls.layerMap[chainID]
+		if l == nil {
+			ls.layerL.Unlock()
+			return nil, fmt.Errorf("layer %s does not exist", chainID)
+		}
+		cacheIDs = append(cacheIDs, l.cacheID)
+	}
+	ls.layerL.Unlock()
+
+	m := &mountedLayer{
+		name:       name,
+		parent:     p,
+		mountID:    ls.mountID(name),
+		layerStore: ls,
+		references: map[RWLayer]*referencedRWLayer{},
+	}
+
+	// Handle init layer
+	if initFunc != nil {
+		parentID := ""
+		if len(cacheIDs) > 0 {
+			parentID = cacheIDs[0]
+		}
+		initID, err := ls.initMount(m.mountID, parentID, mountLabel, initFunc, storageOpt)
+		if err != nil {
+			return nil, err
+		}
+		m.initID = initID
+		// Prepend init layer so it sits between RW layer and the rest
+		cacheIDs = append([]string{initID}, cacheIDs...)
+	}
+
+	createOpts := &graphdriver.CreateOpts{StorageOpt: storageOpt}
+	if err := cd.CreateReadWriteComposed(m.mountID, cacheIDs, createOpts); err != nil {
+		return nil, err
+	}
+	if err := ls.saveMount(m); err != nil {
+		if removeErr := ls.driver.Remove(m.mountID); removeErr != nil {
+			log.G(context.TODO()).WithFields(log.Fields{"mount-id": m.mountID, "error": removeErr}).Error("Failed to clean up composed RW layer")
+		}
+		return nil, err
+	}
+
+	return m.getReference(), nil
+}
+
 func (ls *layerStore) GetRWLayer(id string) (RWLayer, error) {
 	ls.locker.Lock(id)
 	defer ls.locker.Unlock(id)
