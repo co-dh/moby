@@ -165,6 +165,11 @@ type Store interface {
 	Map() map[ChainID]Layer
 	Release(Layer) ([]Metadata, error)
 	CreateRWLayer(id string, parent ChainID, opts *CreateRWLayerOpts) (RWLayer, error)
+	// CreateRWLayerComposed creates a writable layer backed by an arbitrary
+	// ordered set of lower layers (from multiple image chains).
+	// primaryParent is the topmost image's chain ID (used for metadata).
+	// lowerChainIDs lists all lower layers top-to-bottom across both images.
+	CreateRWLayerComposed(id string, primaryParent ChainID, lowerChainIDs []ChainID, opts *CreateRWLayerOpts) (RWLayer, error)
 	GetRWLayer(id string) (RWLayer, error)
 	GetMountID(id string) (string, error)
 	ReleaseRWLayer(RWLayer) ([]Metadata, error)

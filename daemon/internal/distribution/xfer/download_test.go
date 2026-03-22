@@ -122,6 +122,10 @@ func (ls *mockLayerStore) CreateRWLayer(string, layer.ChainID, *layer.CreateRWLa
 	return nil, errors.New("not implemented")
 }
 
+func (ls *mockLayerStore) CreateRWLayerComposed(string, layer.ChainID, []layer.ChainID, *layer.CreateRWLayerOpts) (layer.RWLayer, error) {
+	return nil, errors.New("not implemented")
+}
+
 func (ls *mockLayerStore) GetRWLayer(string) (layer.RWLayer, error) {
 	return nil, errors.New("not implemented")
 }

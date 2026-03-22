@@ -416,6 +416,71 @@ func (d *Driver) create(id, parent string, opts *graphdriver.CreateOpts) (retErr
 	return nil
 }
 
+// CreateReadWriteComposed creates a writable layer with an arbitrary set of
+// lower layers identified by their cache IDs, ordered uppermost-first.
+// This supports image composition where layers come from multiple image chains.
+func (d *Driver) CreateReadWriteComposed(id string, lowerCacheIDs []string, opts *graphdriver.CreateOpts) (retErr error) {
+	if len(lowerCacheIDs) == 0 {
+		return d.CreateReadWrite(id, "", opts)
+	}
+	if len(lowerCacheIDs) > maxDepth {
+		return errors.New("max depth exceeded")
+	}
+
+	dir := d.dir(id)
+	cuid := os.Getuid()
+	uid, gid := d.idMap.RootPair()
+	if err := user.MkdirAllAndChown(path.Dir(dir), 0o710, cuid, gid); err != nil {
+		return err
+	}
+	if err := user.MkdirAndChown(dir, 0o710, cuid, gid); err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			os.RemoveAll(dir)
+		}
+	}()
+
+	if opts != nil && len(opts.StorageOpt) > 0 {
+		driver := &Driver{}
+		if err := d.parseStorageOpt(opts.StorageOpt, driver); err != nil {
+			return err
+		}
+		if driver.options.quota.Size > 0 {
+			if err := d.quotaCtl.SetQuota(dir, driver.options.quota); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := user.MkdirAndChown(path.Join(dir, diffDirName), 0o755, uid, gid); err != nil {
+		return err
+	}
+	if err := user.MkdirAndChown(path.Join(dir, workDirName), 0o700, uid, gid); err != nil {
+		return err
+	}
+
+	lid := overlayutils.GenerateID(idLength, logger)
+	if err := os.Symlink(path.Join("..", id, diffDirName), path.Join(d.home, linkDir, lid)); err != nil {
+		return err
+	}
+	if err := atomicwriter.WriteFile(path.Join(dir, "link"), []byte(lid), 0o644); err != nil {
+		return err
+	}
+
+	// Build lower file from cache IDs: read each layer's link symlink name
+	lowers := make([]string, 0, len(lowerCacheIDs))
+	for _, cacheID := range lowerCacheIDs {
+		link, err := os.ReadFile(path.Join(d.dir(cacheID), "link"))
+		if err != nil {
+			return fmt.Errorf("reading link for cache layer %s: %w", cacheID, err)
+		}
+		lowers = append(lowers, path.Join(linkDir, string(link)))
+	}
+	return atomicwriter.WriteFile(path.Join(dir, lowerFile), []byte(strings.Join(lowers, ":")), 0o644)
+}
+
 // Parse overlay storage options
 func (d *Driver) parseStorageOpt(storageOpt map[string]string, driver *Driver) error {
 	// Read size to set the disk project quota per container
